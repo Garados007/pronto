@@ -3,13 +3,13 @@
 
 use std::convert::TryInto;
 
-use actix_web::{ HttpResponse, Responder, get, post, web};
+use actix_web::{get, post, web, HttpRequest, HttpResponse, Responder};
 use actix_files::NamedFile;
 use serde_json::json;
 use uuid::Uuid;
 use super::model::*;
 
-fn get_header(req: &web::HttpRequest, name: &str) -> Option<String> {
+fn get_header(req: &HttpRequest, name: &str) -> Option<String> {
     Some(req.headers()
         .get(name)?
         .to_str()
@@ -77,7 +77,7 @@ async fn index_json() -> actix_web::Result<NamedFile> {
 }
 
 #[post("/v1/update")]
-async fn update(req: web::HttpRequest, request: web::Json<GameServerInfo>) -> impl Responder {
+async fn update(req: HttpRequest, request: web::Json<GameServerInfo>) -> impl Responder {
     let token = match get_header(&req, "token") {
         Some(token) => token,
         None => return HttpResponse::Forbidden().finish(),
@@ -269,7 +269,7 @@ async fn new_post(request: web::Json<NewRequest>) -> impl Responder {
 }
 
 #[post("/v1/token")]
-async fn token_post(req: web::HttpRequest, request: web::Json<FastTokenAddRequest>) -> impl Responder {
+async fn token_post(req: HttpRequest, request: web::Json<FastTokenAddRequest>) -> impl Responder {
     let token = match get_header(&req, "token") {
         Some(token) => token,
         None => return HttpResponse::Forbidden().finish(),
