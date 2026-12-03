@@ -52,3 +52,65 @@ impl ResponseError for ApiError {
             .json(json!({ "message": message }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::body::MessageBody;
+    use diesel::result::DatabaseErrorKind;
+
+    fn body_json(response: HttpResponse) -> serde_json::Value {
+        let bytes = response.into_body().try_into_bytes().expect("body is not in memory");
+        serde_json::from_slice(&bytes).expect("body is not json")
+    }
+
+    #[test]
+    fn display_shows_message() {
+        assert_eq!(ApiError::new(400, "bad".to_string()).to_string(), "bad");
+    }
+
+    #[test]
+    fn diesel_not_found_is_404() {
+        let err: ApiError = DieselError::NotFound.into();
+        assert_eq!(err.status_code, 404);
+        assert_eq!(err.message, "Record not found");
+    }
+
+    #[test]
+    fn diesel_database_error_is_409() {
+        let err: ApiError = DieselError::DatabaseError(
+            DatabaseErrorKind::UniqueViolation,
+            Box::new("duplicate key".to_string()),
+        ).into();
+        assert_eq!(err.status_code, 409);
+        assert_eq!(err.message, "duplicate key");
+    }
+
+    #[test]
+    fn other_diesel_errors_are_500() {
+        let err: ApiError = DieselError::RollbackTransaction.into();
+        assert_eq!(err.status_code, 500);
+        assert!(err.message.starts_with("Diesel error: "));
+    }
+
+    #[test]
+    fn client_errors_keep_their_message() {
+        let response = ApiError::new(404, "missing".to_string()).error_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(response)["message"], "missing");
+    }
+
+    #[test]
+    fn server_errors_hide_their_message() {
+        let response = ApiError::new(503, "db is down".to_string()).error_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response)["message"], "Internal server error");
+    }
+
+    #[test]
+    fn invalid_status_code_becomes_500() {
+        let response = ApiError::new(1000, "weird".to_string()).error_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_json(response)["message"], "Internal server error");
+    }
+}

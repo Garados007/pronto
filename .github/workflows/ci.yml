@@ -17,6 +17,21 @@ jobs:
   build:
     name: Build & test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: pronto
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:password@localhost:5432/pronto
     steps:
       - uses: actions/checkout@v7
 
@@ -24,14 +39,28 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libpq-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Build
         run: cargo build --locked --all-targets
 
-      - name: Test
-        run: cargo test --locked
+      # database tests are #[ignore]d by default, so they don't fail without a database
+      - name: Test with coverage
+        run: cargo llvm-cov --locked --summary-only -- --include-ignored
+
+      - name: Write coverage summary
+        run: |
+          {
+            echo '## Test coverage'
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   openapi:
     name: Validate OpenAPI spec

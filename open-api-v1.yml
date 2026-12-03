@@ -1,7 +1,7 @@
 openapi: '3.0.2'
 info:
   title: Pronto REST Api
-  version: '1.2'
+  version: '1.3'
   description: |
     Open Api Specification for Pronto.
 
@@ -50,25 +50,21 @@ components:
           example: https://game1.example.com/api/v1/
         developer:
           type: boolean
-          description: true if this only for delevoper
-          default: false
+          description: true if this server is only meant for developers
         fallback:
           type: boolean
           description: |
             this server is meant to be a fallback if other servers are
             full.
-          default: false
         full:
           type: boolean
           description: |
             true if the server is full. No new rooms will be sent to here.
-          default: false
         maintenance:
           type: boolean
           description: |
             true if the server will be restarted very soon for maintenance.
             No new games will be sent here.
-          default: false
         max-clients:
           type: integer
           nullable: true
@@ -109,18 +105,24 @@ components:
       required:
         - name
         - uri
+        - developer
+        - fallback
+        - full
+        - maintenance
         - games
     ServerInfoEx:
       type: object
       properties:
         id:
           type: string
-          description: The internal id for this server
-          example: id-for-game-server
+          description: The internal id for this server (32 lowercase hex chars)
+          example: 0e2b4c6f8a1d4e3fb5c7d9e1f3a5b7c9
         last-seen:
           type: string
-          description: "the ISO8601 date of the last update"
-          example: "2020-10-30T15:35:49"
+          description: |
+            the UTC date and time of the last update in the format
+            `YYYY-MM-DD hh:mm:ss.ffffff`
+          example: "2020-10-30 15:35:49.123456"
         last-seen-sec:
           type: number
           description: seconds since last update
@@ -176,11 +178,11 @@ paths:
           in: query
           description: |
             Include fallback server. If this parameter is not set or false
-            fallback server will only be listet if they are currently in use.
+            fallback server are not listed.
           example: false
           schema:
             type: boolean
-        - name: exlude-full
+        - name: exclude-full
           in: query
           description: |
             Exclude full server from the output
@@ -301,10 +303,18 @@ paths:
       tags:
         - Join Tokens
       description: |
-        Creates a new fast join token that can be used for any clients in the next 15 minutes.
+        Creates a new fast join token that can be used for any clients in the next 20 minutes.
+
+        After that the token is blocked for another 40 minutes, so it is not handed out again for
+        a different lobby right away, and is deleted afterwards.
+
+        Tokens consist of uppercase letters and digits and are at least 4 chars long. If many tokens
+        are in use, longer tokens are generated.
       parameters:
         - name: token
-          description: The authentification token of the game server
+          description: |
+            The authentification token of the game server. The server has to be registered with
+            `/update` first.
           in: header
           schema:
             type: string
@@ -349,7 +359,7 @@ paths:
       parameters:
         - name: token
           in: path
-          description: The provided token.
+          description: The provided token. It is case insensitive.
           schema:
             type: string
           required: true
@@ -394,7 +404,7 @@ paths:
                   - api-uri
                   
         404:
-          description: Token not found or invalid
+          description: Token not found or no longer valid
 
 
 
