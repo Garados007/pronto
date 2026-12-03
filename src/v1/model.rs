@@ -139,7 +139,7 @@ impl GameServer {
             )?;
         }
 
-        self.id = id.to_simple()
+        self.id = id.simple()
             .encode_lower(&mut Uuid::encode_buffer())
             .to_string();
         self.last_seen = now.to_string();
@@ -154,7 +154,7 @@ impl TryFrom<crate::db::model::Server> for GameServer {
 
     fn try_from(value: crate::db::model::Server) -> Result<Self, Self::Error> {
         Ok(GameServer {
-            id: Uuid::to_simple(value.id)
+            id: Uuid::simple(value.id)
                 .encode_lower(&mut Uuid::encode_buffer())
                 .to_string(),
             last_seen: chrono::NaiveDateTime::to_string(&value.last_seen),
@@ -174,7 +174,7 @@ impl TryFrom<(crate::db::model::Server, crate::db::model::ServerInfo)> for GameS
 
     fn try_from((v1, v2): (crate::db::model::Server, crate::db::model::ServerInfo)) -> Result<Self, Self::Error> {
         Ok(GameServer {
-            id: Uuid::to_simple(v1.id)
+            id: Uuid::simple(v1.id)
                 .encode_lower(&mut Uuid::encode_buffer())
                 .to_string(),
             last_seen: chrono::NaiveDateTime::to_string(&v1.last_seen),
@@ -303,7 +303,7 @@ impl TryFrom<crate::db::model::FastToken> for FastTokenFetchResponse {
         for game in &server.info.games {
             if game.name == value.game {
                 return Ok(FastTokenFetchResponse {
-                    server: Uuid::to_simple(value.server_id)
+                    server: Uuid::simple(value.server_id)
                         .encode_lower(&mut Uuid::encode_buffer())
                         .to_string(),
                     game: value.game,
@@ -315,7 +315,7 @@ impl TryFrom<crate::db::model::FastToken> for FastTokenFetchResponse {
         }
 
         Ok(FastTokenFetchResponse {
-            server: Uuid::to_simple(value.server_id)
+            server: Uuid::simple(value.server_id)
                 .encode_lower(&mut Uuid::encode_buffer())
                 .to_string(),
             game: value.game,
