@@ -14,6 +14,8 @@ mod db;
 mod schema;
 mod v1;
 mod tokens;
+#[cfg(test)]
+mod test_support;
 
 #[actix_rt::main]
 async fn main() -> std::io::Result<()> {

@@ -1,6 +1,6 @@
 use std::convert::{TryFrom, TryInto};
 
-use rand::prelude::Distribution;
+use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use crate::api_error::ApiError;
@@ -93,6 +93,7 @@ impl GameServer {
                 crate::db::model::ServerInfo::delete(info.id)?;
                 old.last_seen = now;
                 old.token = token.to_string();
+                old.updated_at = Some(now);
                 old = crate::db::model::Server::update(old)?;
                 old.id
             } else {
@@ -231,6 +232,15 @@ pub struct FastTokenAddRequest {
 }
 
 const MAX_FAST_TOKEN_SIZE: usize = 4;
+const FAST_TOKEN_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// Creates a random fast token of `MAX_FAST_TOKEN_SIZE` chars from `FAST_TOKEN_ALPHABET`.
+fn random_fast_token() -> String {
+    let mut rng = rand::rng();
+    (0..MAX_FAST_TOKEN_SIZE)
+        .map(|_| *FAST_TOKEN_ALPHABET.choose(&mut rng).expect("alphabet is empty") as char)
+        .collect()
+}
 
 impl TryFrom<(Uuid, FastTokenAddRequest)> for crate::db::model::FastToken {
     type Error = ApiError;
@@ -242,17 +252,8 @@ impl TryFrom<(Uuid, FastTokenAddRequest)> for crate::db::model::FastToken {
         )
             .expect("limit traveled back in time")
             .naive_utc();
-        let range = "ABCDEFGHIJKLMOPQRSTUVWXYZ0123456789";
-        let mut rng = rand::thread_rng();
-        let dist = rand::distributions::Uniform::new(0, range.len());
-        let mut token = String::with_capacity(MAX_FAST_TOKEN_SIZE);
         loop {
-            token.clear();
-            for _ in 0..MAX_FAST_TOKEN_SIZE {
-                token.push(range.chars().nth(dist.sample(&mut rng))
-                    .expect("random out of range")
-                );
-            }
+            let token = random_fast_token();
             if let Err(_) = crate::db::model::FastToken::find_by_token_checked(&token, limit) {
                 return crate::db::model::FastToken::create(
                     crate::db::model::FastToken {
@@ -323,5 +324,207 @@ impl TryFrom<crate::db::model::FastToken> for FastTokenFetchResponse {
             api_uri: server.info.uri,
             game_uri: None,
         })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::model::{self as db, tests::{new_game, new_info, new_server, now}};
+    use crate::test_support::{init_db, unique};
+
+    fn db_game() -> db::ServerGame {
+        db::ServerGame {
+            id: Uuid::new_v4(),
+            name: "chess".to_string(),
+            uri: "ws://game".to_string(),
+            rooms: 3,
+            max_rooms: None,
+            clients: 7,
+            game_info_id: Uuid::new_v4(),
+            created_at: now(),
+            updated_at: None,
+        }
+    }
+
+    fn info(name: &str, games: Vec<(&str, &str)>) -> GameServerInfo {
+        GameServerInfo {
+            name: name.to_string(),
+            uri: "http://api".to_string(),
+            developer: false,
+            fallback: true,
+            full: false,
+            maintenance: false,
+            max_clients: Some(20),
+            games: games.into_iter()
+                .map(|(name, uri)| GameServerEntry {
+                    name: name.to_string(),
+                    uri: uri.to_string(),
+                    rooms: 1,
+                    max_rooms: Some(2),
+                    clients: 3,
+                })
+                .collect(),
+        }
+    }
+
+    fn simple(id: Uuid) -> String {
+        id.simple().to_string()
+    }
+
+    #[test]
+    fn game_entry_from_db_game() {
+        let game = db_game();
+        let by_ref: GameServerEntry = (&game).into();
+        let owned: GameServerEntry = game.into();
+        for entry in [by_ref, owned] {
+            assert_eq!(entry.name, "chess");
+            assert_eq!(entry.uri, "ws://game");
+            assert_eq!(entry.rooms, 3);
+            assert_eq!(entry.max_rooms, None);
+            assert_eq!(entry.clients, 7);
+        }
+    }
+
+    #[test]
+    fn serde_uses_kebab_case_names() {
+        let json = serde_json::to_value(GameServer {
+            id: "id".to_string(),
+            last_seen: "now".to_string(),
+            last_seen_sec: 1.5,
+            info: info("server", vec![("chess", "ws://chess")]),
+        }).unwrap();
+        assert_eq!(json["last-seen"], "now");
+        assert_eq!(json["last-seen-sec"], 1.5);
+        assert_eq!(json["info"]["max-clients"], 20);
+        assert_eq!(json["info"]["games"][0]["max-rooms"], 2);
+
+        let query: ListQuery = serde_json::from_str(
+            r#"{"include-dev":true,"include-fallback":false,"exclude-full":true}"#
+        ).unwrap();
+        assert_eq!(query.include_dev, Some(true));
+        assert_eq!(query.include_fallback, Some(false));
+        assert_eq!(query.exclude_full, Some(true));
+
+        let json = serde_json::to_value(NewResponse {
+            id: "id".to_string(),
+            api_uri: "api".to_string(),
+            game_uri: "game".to_string(),
+        }).unwrap();
+        assert_eq!(json["api-uri"], "api");
+        assert_eq!(json["game-uri"], "game");
+    }
+
+    #[test]
+    fn fast_token_add_response_from_db() {
+        let response: FastTokenAddResponse = db::FastToken {
+            id: Uuid::new_v4(),
+            token: "ABCD".to_string(),
+            server_id: Uuid::new_v4(),
+            game: "game".to_string(),
+            lobby: "lobby".to_string(),
+            created_at: now(),
+            updated_at: None,
+        }.into();
+        assert_eq!(response.token, "ABCD");
+    }
+
+    #[test]
+    fn random_fast_token_uses_alphabet() {
+        for _ in 0..100 {
+            let token = random_fast_token();
+            assert_eq!(token.len(), MAX_FAST_TOKEN_SIZE);
+            assert!(token.bytes().all(|c| FAST_TOKEN_ALPHABET.contains(&c)), "{}", token);
+        }
+    }
+
+    #[test]
+    fn fast_token_alphabet_is_complete() {
+        let expected: Vec<u8> = (b'A'..=b'Z').chain(b'0'..=b'9').collect();
+        assert_eq!(FAST_TOKEN_ALPHABET, expected.as_slice());
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn save_creates_and_replaces_server() {
+        init_db();
+        let token = unique("save");
+        let mut server = GameServer {
+            id: String::new(),
+            last_seen: String::new(),
+            last_seen_sec: 99.0,
+            info: info("first", vec![("chess", "ws://chess"), ("go", "ws://go")]),
+        };
+        server.save(&token).unwrap();
+        assert_eq!(server.last_seen_sec, 0.0);
+        let first_id = server.id.clone();
+        let stored = db::Server::find_by_token(&token).unwrap();
+        assert_eq!(simple(stored.id), first_id);
+        assert_eq!(stored.updated_at, None);
+
+        // saving again with the same token replaces the info and games
+        server.info = info("second", vec![("chess", "ws://chess2")]);
+        server.save(&token).unwrap();
+        assert_eq!(server.id, first_id);
+
+        let stored = db::Server::find_by_token(&token).unwrap();
+        assert!(stored.updated_at.is_some());
+        let loaded: GameServer = stored.try_into().unwrap();
+        assert_eq!(loaded.id, first_id);
+        assert_eq!(loaded.info.name, "second");
+        assert_eq!(loaded.info.games.len(), 1);
+        assert_eq!(loaded.info.games[0].uri, "ws://chess2");
+        assert!(loaded.last_seen_sec < 60.0);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn game_server_from_server_and_info() {
+        init_db();
+        let server = new_server();
+        let db_info = new_info(server.id, true, false, true);
+        new_game(db_info.id, "chess");
+
+        let loaded: GameServer = (server, db_info).try_into().unwrap();
+        assert!(loaded.info.developer);
+        assert!(loaded.info.full);
+        assert_eq!(loaded.info.max_clients, Some(10));
+        assert_eq!(loaded.info.games[0].name, "chess");
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn game_server_without_info_fails() {
+        init_db();
+        let result: Result<GameServer, _> = new_server().try_into();
+        assert_eq!(result.err().unwrap().status_code, 404);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn fast_token_create_and_fetch() {
+        init_db();
+        let server = new_server();
+        let db_info = new_info(server.id, false, false, false);
+        new_game(db_info.id, "chess");
+
+        let request = |game: &str| FastTokenAddRequest {
+            game: game.to_string(),
+            lobby: "lobby-1".to_string(),
+        };
+
+        let token: db::FastToken = (server.id, request("chess")).try_into().unwrap();
+        assert_eq!(token.token.len(), MAX_FAST_TOKEN_SIZE);
+        let fetched: FastTokenFetchResponse = token.try_into().unwrap();
+        assert_eq!(fetched.server, simple(server.id));
+        assert_eq!(fetched.game, "chess");
+        assert_eq!(fetched.lobby, "lobby-1");
+        assert_eq!(fetched.api_uri, "http://api.example");
+        assert_eq!(fetched.game_uri.as_deref(), Some("http://game.example"));
+
+        // a game the server doesn't host has no game uri
+        let token: db::FastToken = (server.id, request("go")).try_into().unwrap();
+        let fetched: FastTokenFetchResponse = token.try_into().unwrap();
+        assert_eq!(fetched.game, "go");
+        assert_eq!(fetched.game_uri, None);
     }
 }
