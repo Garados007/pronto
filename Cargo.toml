@@ -24,4 +24,4 @@ diesel_migrations = "2.2"
 lazy_static = "1.4.0"
 r2d2 = "0.8.9"
 uuid = { version = "1", features = ["serde", "v4"] }
-rand = "0.8.6"
+rand = "0.10.4"
