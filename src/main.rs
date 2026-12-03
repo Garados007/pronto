@@ -17,6 +17,20 @@ mod tokens;
 #[cfg(test)]
 mod test_support;
 
+/// Deletes expired fast tokens once a minute.
+async fn cleanup_fast_tokens() {
+    let mut interval = actix_rt::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        interval.tick().await;
+        match actix_web::web::block(v1::model::cleanup_fast_tokens).await {
+            Ok(Ok(0)) => {},
+            Ok(Ok(count)) => info!("deleted {} expired fast tokens", count),
+            Ok(Err(e)) => error!("failed to delete expired fast tokens: {}", e),
+            Err(e) => error!("failed to delete expired fast tokens: {}", e),
+        }
+    }
+}
+
 #[actix_rt::main]
 async fn main() -> std::io::Result<()> {
     println!("init pronto server ...");
@@ -25,6 +39,8 @@ async fn main() -> std::io::Result<()> {
     env_logger::init();
     db::init();
     tokens::init();
+
+    actix_rt::spawn(cleanup_fast_tokens());
 
     let mut listenfd = ListenFd::from_env();
     let mut server = HttpServer::new(|| {

@@ -341,6 +341,42 @@ impl FastToken {
         Ok(result)
     }
     
+    /// Inserts the entry unless its token is already in the table. Returns `None` in that case.
+    pub fn try_create(entry: Self) -> Result<Option<Self>, ApiError> {
+        let mut conn = crate::db::connection()?;
+
+        let result = diesel::insert_into(fast_token::table)
+            .values(entry)
+            .on_conflict(fast_token::token)
+            .do_nothing()
+            .get_result(&mut conn)
+            .optional()?;
+
+        Ok(result)
+    }
+
+    pub fn count() -> Result<i64, ApiError> {
+        let mut conn = crate::db::connection()?;
+
+        let result = fast_token::table
+            .count()
+            .get_result(&mut conn)?;
+
+        Ok(result)
+    }
+
+    /// Deletes all tokens created before `limit`.
+    pub fn delete_created_before(limit: NaiveDateTime) -> Result<usize, ApiError> {
+        let mut conn = crate::db::connection()?;
+
+        let res = diesel::delete(
+            fast_token::table
+                .filter(fast_token::created_at.lt(limit))
+        ).execute(&mut conn)?;
+
+        Ok(res)
+    }
+
     pub fn create(entry: Self) -> Result<Self, ApiError> {
         let mut conn = crate::db::connection()?;
 
@@ -572,5 +608,41 @@ pub(crate) mod tests {
 
         assert_eq!(FastToken::delete(token.id).unwrap(), 1);
         assert!(FastToken::find_by_id(token.id).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn fast_token_try_create_skips_existing_tokens() {
+        init_db();
+        let server = new_server();
+        let existing = new_fast_token(server.id, now());
+        let count = FastToken::count().unwrap();
+        assert!(count >= 1);
+
+        let entry = |token: String| FastToken {
+            id: Uuid::new_v4(),
+            token,
+            server_id: server.id,
+            game: "game".to_string(),
+            lobby: "lobby".to_string(),
+            created_at: now(),
+            updated_at: None,
+        };
+        assert!(FastToken::try_create(entry(existing.token.clone())).unwrap().is_none());
+        let created = FastToken::try_create(entry(unique("fast"))).unwrap().unwrap();
+        assert_eq!(FastToken::find_by_id(created.id).unwrap().token, created.token);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn fast_token_delete_created_before() {
+        init_db();
+        let server = new_server();
+        let recent = new_fast_token(server.id, now() - chrono::Duration::minutes(30));
+        let expired = new_fast_token(server.id, now() - chrono::Duration::minutes(61));
+
+        assert!(FastToken::delete_created_before(now() - chrono::Duration::minutes(60)).unwrap() >= 1);
+        assert!(FastToken::find_by_id(recent.id).is_ok());
+        assert!(FastToken::find_by_id(expired.id).is_err());
     }
 }

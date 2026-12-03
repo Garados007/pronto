@@ -289,15 +289,10 @@ async fn token_post(req: HttpRequest, request: web::Json<FastTokenAddRequest>) -
 }
 
 #[get("/v1/token/{token}")]
-async fn token_get(token: web::Path<String>) -> impl Responder {let now = chrono::Utc::now();
-    let limit = now.checked_sub_signed(
-        chrono::Duration::minutes(20)
-    )
-        .expect("limit traveled back in time")
-        .naive_utc();
+async fn token_get(token: web::Path<String>) -> impl Responder {
     let result = crate::db::model::FastToken::find_by_token_checked(
-        &token.into_inner().to_uppercase(), 
-        limit
+        &token.into_inner().to_uppercase(),
+        fast_token_valid_since()
     );
     match result {
         Ok(x) => {

@@ -231,13 +231,47 @@ pub struct FastTokenAddRequest {
     pub lobby: String,
 }
 
-const MAX_FAST_TOKEN_SIZE: usize = 4;
-const FAST_TOKEN_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+// Fast token lifecycle:
+// - for the first FAST_TOKEN_VALID_MINUTES a token can be fetched,
+// - afterwards it stays blocked in the database, so it isn't handed out again right away,
+// - once it is older than FAST_TOKEN_LIFETIME_MINUTES it gets deleted by `cleanup_fast_tokens`.
+const FAST_TOKEN_VALID_MINUTES: i64 = 20;
+const FAST_TOKEN_LIFETIME_MINUTES: i64 = 60;
 
-/// Creates a random fast token of `MAX_FAST_TOKEN_SIZE` chars from `FAST_TOKEN_ALPHABET`.
-fn random_fast_token() -> String {
+const MIN_FAST_TOKEN_SIZE: usize = 4;
+const FAST_TOKEN_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+/// The stored tokens may use up to 1/FAST_TOKEN_MAX_USAGE (5%) of all possible tokens.
+const FAST_TOKEN_MAX_USAGE: u128 = 20;
+
+fn minutes_ago(minutes: i64) -> chrono::NaiveDateTime {
+    chrono::Utc::now().naive_utc() - chrono::Duration::minutes(minutes)
+}
+
+/// Tokens created after this point in time are valid.
+pub fn fast_token_valid_since() -> chrono::NaiveDateTime {
+    minutes_ago(FAST_TOKEN_VALID_MINUTES)
+}
+
+/// Deletes all fast tokens that are no longer valid or blocked. Returns how many were deleted.
+pub fn cleanup_fast_tokens() -> Result<usize, ApiError> {
+    crate::db::model::FastToken::delete_created_before(minutes_ago(FAST_TOKEN_LIFETIME_MINUTES))
+}
+
+/// The token size to use when `count` tokens are stored: the smallest size (but at least
+/// `MIN_FAST_TOKEN_SIZE`) for which the stored tokens don't use more than 5% of all possible tokens.
+fn fast_token_size(count: i64) -> usize {
+    let count = count.max(0) as u128;
+    let mut size = MIN_FAST_TOKEN_SIZE;
+    while count * FAST_TOKEN_MAX_USAGE > (FAST_TOKEN_ALPHABET.len() as u128).pow(size as u32) {
+        size += 1;
+    }
+    size
+}
+
+/// Creates a random fast token of `size` chars from `FAST_TOKEN_ALPHABET`.
+fn random_fast_token(size: usize) -> String {
     let mut rng = rand::rng();
-    (0..MAX_FAST_TOKEN_SIZE)
+    (0..size)
         .map(|_| *FAST_TOKEN_ALPHABET.choose(&mut rng).expect("alphabet is empty") as char)
         .collect()
 }
@@ -246,26 +280,21 @@ impl TryFrom<(Uuid, FastTokenAddRequest)> for crate::db::model::FastToken {
     type Error = ApiError;
 
     fn try_from((server_id, value): (Uuid, FastTokenAddRequest)) -> Result<Self, Self::Error> {
-        let now = chrono::Utc::now();
-        let limit = now.checked_sub_signed(
-            chrono::Duration::minutes(20)
-        )
-            .expect("limit traveled back in time")
-            .naive_utc();
+        let now = chrono::Utc::now().naive_utc();
+        let size = fast_token_size(crate::db::model::FastToken::count()?);
+        // valid and blocked tokens are still in the table, so try_create only accepts unused tokens
         loop {
-            let token = random_fast_token();
-            if let Err(_) = crate::db::model::FastToken::find_by_token_checked(&token, limit) {
-                return crate::db::model::FastToken::create(
-                    crate::db::model::FastToken {
-                        id: Uuid::new_v4(),
-                        token,
-                        server_id,
-                        game: value.game,
-                        lobby: value.lobby,
-                        created_at: now.naive_utc(),
-                        updated_at: None,
-                    }
-                );
+            let entry = crate::db::model::FastToken {
+                id: Uuid::new_v4(),
+                token: random_fast_token(size),
+                server_id,
+                game: value.game.clone(),
+                lobby: value.lobby.clone(),
+                created_at: now,
+                updated_at: None,
+            };
+            if let Some(created) = crate::db::model::FastToken::try_create(entry)? {
+                return Ok(created);
             }
         }
     }
@@ -430,11 +459,24 @@ mod tests {
 
     #[test]
     fn random_fast_token_uses_alphabet() {
-        for _ in 0..100 {
-            let token = random_fast_token();
-            assert_eq!(token.len(), MAX_FAST_TOKEN_SIZE);
+        for size in [4, 5] {
+            let token = random_fast_token(size);
+            assert_eq!(token.len(), size);
             assert!(token.bytes().all(|c| FAST_TOKEN_ALPHABET.contains(&c)), "{}", token);
         }
+    }
+
+    #[test]
+    fn fast_token_size_grows_above_five_percent_usage() {
+        // 36^4 = 1_679_616 possible tokens, 5% of them are 83_980.8
+        assert_eq!(fast_token_size(-1), 4);
+        assert_eq!(fast_token_size(0), 4);
+        assert_eq!(fast_token_size(83_980), 4);
+        assert_eq!(fast_token_size(83_981), 5);
+        // 36^5 = 60_466_176, 5% are 3_023_308.8
+        assert_eq!(fast_token_size(3_023_308), 5);
+        assert_eq!(fast_token_size(3_023_309), 6);
+        assert_eq!(fast_token_size(i64::MAX), 14);
     }
 
     #[test]
@@ -513,7 +555,7 @@ mod tests {
         };
 
         let token: db::FastToken = (server.id, request("chess")).try_into().unwrap();
-        assert_eq!(token.token.len(), MAX_FAST_TOKEN_SIZE);
+        assert!(token.token.len() >= MIN_FAST_TOKEN_SIZE);
         let fetched: FastTokenFetchResponse = token.try_into().unwrap();
         assert_eq!(fetched.server, simple(server.id));
         assert_eq!(fetched.game, "chess");
@@ -526,5 +568,34 @@ mod tests {
         let fetched: FastTokenFetchResponse = token.try_into().unwrap();
         assert_eq!(fetched.game, "go");
         assert_eq!(fetched.game_uri, None);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn cleanup_deletes_only_tokens_past_their_lifetime() {
+        init_db();
+        let server = new_server();
+        let token = |age: i64| db::FastToken::create(db::FastToken {
+            id: Uuid::new_v4(),
+            token: unique("fast"),
+            server_id: server.id,
+            game: "game".to_string(),
+            lobby: "lobby".to_string(),
+            created_at: minutes_ago(age),
+            updated_at: None,
+        }).unwrap();
+        let valid = token(10);
+        let blocked = token(FAST_TOKEN_VALID_MINUTES + 10);
+        let expired = token(FAST_TOKEN_LIFETIME_MINUTES + 1);
+
+        // a blocked token can't be fetched anymore ...
+        assert!(db::FastToken::find_by_token_checked(&valid.token, fast_token_valid_since()).is_ok());
+        assert!(db::FastToken::find_by_token_checked(&blocked.token, fast_token_valid_since()).is_err());
+
+        // ... but it stays in the database until its lifetime is over
+        assert!(cleanup_fast_tokens().unwrap() >= 1);
+        assert!(db::FastToken::find_by_id(valid.id).is_ok());
+        assert!(db::FastToken::find_by_id(blocked.id).is_ok());
+        assert!(db::FastToken::find_by_id(expired.id).is_err());
     }
 }
