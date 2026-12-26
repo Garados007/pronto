@@ -84,6 +84,57 @@ impl Server {
         Ok(server)
     }
 
+    /// Creates the server or, if its token is already known, refreshes the existing entry. The
+    /// info and games of the server are replaced with the given ones.
+    ///
+    /// Everything happens in a single transaction. The upsert locks the server row, so concurrent
+    /// calls for the same token are executed one after another.
+    pub fn save_with_info(
+        server: Server,
+        mut info: ServerInfo,
+        mut games: Vec<ServerGame>
+    ) -> Result<Self, ApiError> {
+        let mut conn = crate::db::connection()?;
+
+        conn.transaction(|conn| {
+            let now = server.last_seen;
+            let server: Server = diesel::insert_into(server::table)
+                .values(server)
+                .on_conflict(server::token)
+                .do_update()
+                .set((
+                    server::last_seen.eq(now),
+                    server::updated_at.eq(Some(now)),
+                ))
+                .get_result(conn)?;
+
+            let old_infos = server_info::table
+                .filter(server_info::server_id.eq(server.id))
+                .select(server_info::id);
+            diesel::delete(
+                server_game::table
+                    .filter(server_game::game_info_id.eq_any(old_infos))
+            ).execute(conn)?;
+            diesel::delete(
+                server_info::table
+                    .filter(server_info::server_id.eq(server.id))
+            ).execute(conn)?;
+
+            info.server_id = server.id;
+            for game in &mut games {
+                game.game_info_id = info.id;
+            }
+            diesel::insert_into(server_info::table)
+                .values(info)
+                .execute(conn)?;
+            diesel::insert_into(server_game::table)
+                .values(games)
+                .execute(conn)?;
+
+            Ok(server)
+        })
+    }
+
     pub fn update(server: Server) -> Result<Self, ApiError> {
         let mut conn = crate::db::connection()?;
 
@@ -541,9 +592,17 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "requires DATABASE_URL"]
+    fn server_has_only_one_info() {
+        init_db();
+        let info = new_info(new_server().id, false, false, false);
+        let duplicate = ServerInfo { id: Uuid::new_v4(), ..info };
+        assert_eq!(ServerInfo::create(duplicate).err().unwrap().status_code, 409);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
     fn server_info_find_by_filter() {
         init_db();
-        let server = new_server();
         let combinations = [
             (false, false, false),
             (true, false, false),
@@ -551,7 +610,7 @@ pub(crate) mod tests {
             (false, false, true),
         ];
         let ids: Vec<Uuid> = combinations.iter()
-            .map(|&(dev, fallback, full)| new_info(server.id, dev, fallback, full).id)
+            .map(|&(dev, fallback, full)| new_info(new_server().id, dev, fallback, full).id)
             .collect();
 
         let found = |dev, fallback, excl_full| -> Vec<bool> {

@@ -85,30 +85,14 @@ pub struct GameServer {
 impl GameServer {
     pub fn save(&mut self, token: &str) -> Result<(), ApiError> {
         let now = chrono::Utc::now().naive_utc();
-        let id = 
-            if let Some(mut old) = crate::db::model::Server::find_by_token(token).ok() {
-            // if let Some(mut old) = GameServer::get_server(&self.id) {
-                let info = crate::db::model::ServerInfo::find_by_server(old.id)?;
-                crate::db::model::ServerGame::delete_by_info(info.id)?;
-                crate::db::model::ServerInfo::delete(info.id)?;
-                old.last_seen = now;
-                old.token = token.to_string();
-                old.updated_at = Some(now);
-                old = crate::db::model::Server::update(old)?;
-                old.id
-            } else {
-                let mut entry = crate::db::model::Server {
-                    id: Uuid::new_v4(),
-                    last_seen: now,
-                    token: token.to_string(),
-                    created_at: now,
-                    updated_at: None,
-                };
-                entry = crate::db::model::Server::create(entry)?;
-                entry.id
-            };
-        
-        let mut info = crate::db::model::ServerInfo {
+        let server = crate::db::model::Server {
+            id: Uuid::new_v4(),
+            last_seen: now,
+            token: token.to_string(),
+            created_at: now,
+            updated_at: None,
+        };
+        let info = crate::db::model::ServerInfo {
             id: Uuid::new_v4(),
             name: self.info.name.clone(),
             uri: self.info.uri.clone(),
@@ -118,27 +102,24 @@ impl GameServer {
             maintenance: self.info.maintenance,
             max_clients: self.info.max_clients
                 .map(|x| x as i32),
-            server_id: id,
+            server_id: server.id,
             created_at: now,
             updated_at: None,
         };
-        info = crate::db::model::ServerInfo::create(info)?;
-
-        for game in &self.info.games {
-            crate::db::model::ServerGame::create(
-                crate::db::model::ServerGame {
-                    id: Uuid::new_v4(),
-                    name: game.name.clone(),
-                    uri: game.uri.clone(),
-                    rooms: game.rooms as i32,
-                    max_rooms: game.max_rooms.map(|x| x as i32),
-                    clients: game.clients as i32,
-                    game_info_id: info.id,
-                    created_at: now,
-                    updated_at: None,
-                }
-            )?;
-        }
+        let games = self.info.games.iter()
+            .map(|game| crate::db::model::ServerGame {
+                id: Uuid::new_v4(),
+                name: game.name.clone(),
+                uri: game.uri.clone(),
+                rooms: game.rooms as i32,
+                max_rooms: game.max_rooms.map(|x| x as i32),
+                clients: game.clients as i32,
+                game_info_id: info.id,
+                created_at: now,
+                updated_at: None,
+            })
+            .collect();
+        let id = crate::db::model::Server::save_with_info(server, info, games)?.id;
 
         self.id = id.simple()
             .encode_lower(&mut Uuid::encode_buffer())
@@ -516,6 +497,62 @@ mod tests {
         assert_eq!(loaded.info.games.len(), 1);
         assert_eq!(loaded.info.games[0].uri, "ws://chess2");
         assert!(loaded.last_seen_sec < 60.0);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn concurrent_saves_keep_a_single_info() {
+        init_db();
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 25;
+        let token = unique("concurrent");
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        // the first round also races for creating the server entry
+        let results: Vec<Result<(), ApiError>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS).map(|thread| {
+                let (token, barrier) = (&token, &barrier);
+                scope.spawn(move || (0..ROUNDS).map(|round| {
+                    let mut server = GameServer {
+                        id: String::new(),
+                        last_seen: String::new(),
+                        last_seen_sec: 0.0,
+                        info: info(&format!("{}-{}", thread, round), vec![("chess", "ws://chess")]),
+                    };
+                    barrier.wait();
+                    server.save(token)
+                }).collect::<Vec<_>>())
+            }).collect();
+            threads.into_iter().flat_map(|x| x.join().unwrap()).collect()
+        });
+        // checked after all threads are done, a panic inside of them would block the others
+        for result in results {
+            result.unwrap();
+        }
+
+        let server = db::Server::find_by_token(&token).unwrap();
+        let infos: Vec<_> = db::ServerInfo::find_all().unwrap()
+            .into_iter()
+            .filter(|x| x.server_id == server.id)
+            .collect();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(db::ServerGame::find_by_info(infos[0].id).unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires DATABASE_URL"]
+    fn save_recovers_server_without_info() {
+        init_db();
+        let stored = new_server();
+        let mut server = GameServer {
+            id: String::new(),
+            last_seen: String::new(),
+            last_seen_sec: 0.0,
+            info: info("recovered", vec![]),
+        };
+        server.save(&stored.token).unwrap();
+        assert_eq!(server.id, simple(stored.id));
+        assert_eq!(db::ServerInfo::find_by_server(stored.id).unwrap().name, "recovered");
     }
 
     #[test]
